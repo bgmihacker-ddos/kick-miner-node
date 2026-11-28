@@ -6,9 +6,13 @@ use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
+use futures_util::future::join_all;
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 pub fn create_router(state: SharedState) -> Router {
@@ -20,6 +24,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route("/api/live", get(live_handler))
         .route("/api/data", get(data_handler))
         .route("/api/bet", post(place_bet_handler))
+        .route("/api/bet/batch", post(place_batch_bet_handler))
         .route("/api/bets", get(bets_handler))
         .route("/debug/logs", get(logs_handler))
         .with_state(state)
@@ -167,10 +172,16 @@ pub struct BetRequest {
     pub amount: Option<u64>,
 }
 
-async fn place_bet_handler(
-    State(state): State<SharedState>,
-    Json(payload): Json<BetRequest>,
-) -> impl IntoResponse {
+#[derive(Debug, Deserialize)]
+pub struct BatchBetRequest {
+    pub bets: Vec<BetRequest>,
+}
+
+async fn execute_single_bet(
+    state: &SharedState,
+    shared_direct_client: Option<&Client>,
+    payload: &BetRequest,
+) -> (StatusCode, Value) {
     let (account_alias, token, proxy, current_points) = {
         let s = state.read().await;
         let matched = if let Some(ref al) = payload.alias {
@@ -191,45 +202,48 @@ async fn place_bet_handler(
             None => {
                 return (
                     StatusCode::NOT_FOUND,
-                    Json(json!({"success": false, "error": "Account not found on this worker"})),
+                    json!({"alias": payload.alias, "success": false, "error": "Account not found on this worker"}),
                 );
             }
         }
     };
 
-    let client = build_http_client(proxy.as_deref());
+    let owned_client;
+    let client = if proxy.is_none() {
+        if let Some(c) = shared_direct_client {
+            c
+        } else {
+            owned_client = build_http_client(None);
+            &owned_client
+        }
+    } else {
+        owned_client = build_http_client(proxy.as_deref());
+        &owned_client
+    };
+
     let mut pts = current_points;
     let requested_amount = payload.amount.unwrap_or(0);
 
     // If points in memory < 10 or amount is 0, fetch live points
     if pts < 10 || requested_amount == 0 {
         if let Some(live_pts) =
-            get_live_points(&client, &payload.streamer, &token, proxy.as_deref()).await
+            get_live_points(client, &payload.streamer, &token, proxy.as_deref()).await
         {
             pts = live_pts;
             let mut s = state.write().await;
             s.set_points(&account_alias, &payload.streamer, live_pts);
-        } else if proxy.is_some() {
-            // fallback direct without proxy
-            let direct_client = build_http_client(None);
-            if let Some(live_pts) =
-                get_live_points(&direct_client, &payload.streamer, &token, None).await
-            {
-                pts = live_pts;
-                let mut s = state.write().await;
-                s.set_points(&account_alias, &payload.streamer, live_pts);
-            }
         }
     }
 
     if pts < 10 {
         return (
             StatusCode::OK,
-            Json(json!({
+            json!({
+                "alias": account_alias,
                 "success": false,
                 "error": format!("Insufficient points ({pts})"),
                 "skipped": true
-            })),
+            }),
         );
     }
 
@@ -244,9 +258,8 @@ async fn place_bet_handler(
         payload.outcome_id, payload.streamer
     );
 
-    // Attempt vote with proxy client
-    let mut vote_res = vote_prediction(
-        &client,
+    let vote_res = vote_prediction(
+        client,
         &payload.streamer,
         &payload.outcome_id,
         final_amount,
@@ -254,21 +267,6 @@ async fn place_bet_handler(
         proxy.as_deref(),
     )
     .await;
-
-    // Direct fallback if proxy attempt failed
-    if vote_res.is_err() && proxy.is_some() {
-        warn!("[{account_alias}] Bet with proxy failed, retrying directly...");
-        let direct_client = build_http_client(None);
-        vote_res = vote_prediction(
-            &direct_client,
-            &payload.streamer,
-            &payload.outcome_id,
-            final_amount,
-            &token,
-            None,
-        )
-        .await;
-    }
 
     match vote_res {
         Ok(res_val) => {
@@ -280,24 +278,54 @@ async fn place_bet_handler(
             ));
             (
                 StatusCode::OK,
-                Json(json!({
+                json!({
+                    "alias": account_alias,
                     "success": true,
                     "amount": final_amount,
                     "result": res_val
-                })),
+                }),
             )
         }
         Err(err_msg) => {
             warn!("[{account_alias}] Bet failed: {err_msg}");
             (
                 StatusCode::OK,
-                Json(json!({
+                json!({
+                    "alias": account_alias,
                     "success": false,
                     "error": err_msg
-                })),
+                }),
             )
         }
     }
+}
+
+async fn place_bet_handler(
+    State(state): State<SharedState>,
+    Json(payload): Json<BetRequest>,
+) -> impl IntoResponse {
+    let (status, val) = execute_single_bet(&state, None, &payload).await;
+    (status, Json(val))
+}
+
+async fn place_batch_bet_handler(
+    State(state): State<SharedState>,
+    Json(payload): Json<BatchBetRequest>,
+) -> impl IntoResponse {
+    let sem = Arc::new(Semaphore::new(12));
+    let shared_client = Arc::new(build_http_client(None));
+    let futs = payload.bets.into_iter().map(|bet| {
+        let st = Arc::clone(&state);
+        let sem_c = Arc::clone(&sem);
+        let cli = Arc::clone(&shared_client);
+        async move {
+            let _permit = sem_c.acquire().await.ok();
+            let (_status, val) = execute_single_bet(&st, Some(&cli), &bet).await;
+            val
+        }
+    });
+    let results = join_all(futs).await;
+    Json(json!({"results": results}))
 }
 
 async fn bets_handler() -> impl IntoResponse {
