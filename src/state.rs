@@ -1,5 +1,10 @@
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::Serialize;
+
+pub fn ist_now() -> DateTime<FixedOffset> {
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    Utc::now().with_timezone(&ist)
+}
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -70,7 +75,7 @@ impl AppState {
         if self.recent_logs.len() >= 250 {
             self.recent_logs.pop_front();
         }
-        let ts = Utc::now().format("%H:%M:%S").to_string();
+        let ts = ist_now().format("%H:%M:%S").to_string();
         self.recent_logs.push_back(format!("[{ts}] {msg}"));
     }
 
@@ -81,7 +86,7 @@ impl AppState {
         stream_id: Option<u64>,
         channel_id: Option<u64>,
     ) {
-        let ts = Utc::now().format("%H:%M:%S").to_string();
+        let ts = ist_now().format("%H:%M:%S").to_string();
         for acc in &mut self.accounts {
             let entry = acc
                 .streamers
@@ -107,7 +112,7 @@ impl AppState {
     }
 
     pub fn set_points(&mut self, alias: &str, streamer: &str, pts: u64) {
-        let ts = Utc::now().format("%H:%M:%S").to_string();
+        let ts = ist_now().format("%H:%M:%S").to_string();
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.alias == alias) {
             let entry = acc
                 .streamers

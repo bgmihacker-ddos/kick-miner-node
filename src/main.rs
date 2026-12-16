@@ -15,7 +15,16 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing::info;
+use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+struct IstTimer;
+
+impl FormatTime for IstTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{} IST", state::ist_now().format("%Y-%m-%d %H:%M:%S%.3f"))
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -24,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,kick_miner=debug".into()),
         )
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_timer(IstTimer))
         .init();
 
     info!("=======================================================");

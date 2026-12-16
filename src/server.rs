@@ -1,11 +1,10 @@
 use crate::kick_api::{build_http_client, get_live_points, vote_prediction};
-use crate::state::SharedState;
+use crate::state::{ist_now, SharedState};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
-use chrono::Utc;
 use futures_util::future::join_all;
 use reqwest::Client;
 use serde::Deserialize;
@@ -77,7 +76,7 @@ async fn health_handler(State(state): State<SharedState>) -> impl IntoResponse {
         "status": "healthy",
         "service": "Kick Channel Points Miner Rust",
         "uptime_seconds": uptime,
-        "timestamp": Utc::now().to_rfc3339(),
+        "timestamp": ist_now().to_rfc3339(),
         "live_streamers_count": live_list.len(),
         "live_streamers": live_list,
         "total_streamers": total_streamers,
@@ -124,7 +123,7 @@ async fn live_handler(State(state): State<SharedState>) -> impl IntoResponse {
         "live_count": live.len(),
         "live_streamers": live,
         "offline_streamers": offline.into_iter().collect::<Vec<_>>(),
-        "timestamp": Utc::now().to_rfc3339()
+        "timestamp": ist_now().to_rfc3339()
     }))
 }
 
