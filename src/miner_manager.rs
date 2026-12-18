@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::kick_api::{build_http_client, get_channel_info, get_live_points, get_ws_token};
+use crate::kick_api::{
+    build_http_client, claim_available_rewards, get_channel_info, get_live_points, get_ws_token,
+};
 use crate::state::SharedState;
 use crate::ws_watcher::run_ws_watcher;
 use futures_util::stream::{self, StreamExt};
@@ -68,6 +70,38 @@ pub async fn run_miner_loop(config: AppConfig, state: SharedState) {
             }
         }
         info!("Background initial points balance fetch complete!");
+    });
+
+    // Hourly background Kick Rewards Hub auto-claimer (Daily Reward, Weekly Reward, Christmas/Seasonal cases)
+    let rw_accounts = config.Accounts.clone();
+    let rw_clients = account_clients.clone();
+    let rw_fallback = global_client.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(90)).await;
+        loop {
+            let mut total_claimed = 0u32;
+            for acc in &rw_accounts {
+                let acc_client = rw_clients
+                    .get(&acc.alias)
+                    .cloned()
+                    .unwrap_or_else(|| rw_fallback.clone());
+                total_claimed += claim_available_rewards(
+                    &acc_client,
+                    &acc.alias,
+                    &acc.token,
+                    acc.proxy.as_deref(),
+                )
+                .await;
+                sleep(Duration::from_millis(350)).await;
+            }
+            if total_claimed > 0 {
+                info!(
+                    "🎁 RewardsHub sweep complete: claimed {total_claimed} crate(s) across {} accounts",
+                    rw_accounts.len()
+                );
+            }
+            sleep(Duration::from_secs(3600)).await;
+        }
     });
 
     loop {

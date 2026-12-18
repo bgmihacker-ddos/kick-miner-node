@@ -418,3 +418,106 @@ pub async fn vote_prediction(
         Err(format!("HTTP {status}: {body_text}"))
     }
 }
+
+/// Fetches Kick Rewards Hub challenges and claims any unlocked ("claimable") daily, weekly, or seasonal crates.
+pub async fn claim_available_rewards(
+    client: &Client,
+    alias: &str,
+    token: &str,
+    proxy: Option<&str>,
+) -> u32 {
+    if token.is_empty() {
+        return 0;
+    }
+    let list_url = "https://web.kick.com/api/v1/gamification/challenges";
+    let auth_str = format!("Bearer {token}");
+    let hdrs: Vec<(&str, &str)> = vec![
+        ("Accept", "application/json"),
+        ("Origin", "https://kick.com"),
+        ("Referer", "https://kick.com/rewards-hub"),
+        ("Authorization", &auth_str),
+    ];
+
+    let challenges_val: Option<Value> = match exec_impersonate("GET", list_url, &hdrs, None, proxy).await {
+        Ok(stdout) => serde_json::from_str::<Value>(&stdout)
+            .ok()
+            .filter(|v| v.get("data").is_some()),
+        Err(err_msg) if err_msg.starts_with("HTTP ") => None,
+        Err(_) => {
+            match client
+                .get(list_url)
+                .header(ORIGIN, "https://kick.com")
+                .header(REFERER, "https://kick.com/rewards-hub")
+                .header(AUTHORIZATION, &auth_str)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+                _ => None,
+            }
+        }
+    };
+
+    let Some(val) = challenges_val else {
+        return 0;
+    };
+    let Some(items) = val.get("data").and_then(|d| d.as_array()) else {
+        return 0;
+    };
+
+    let mut claimed_count = 0u32;
+    for ch in items {
+        let status = ch.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if status != "claimable" {
+            continue;
+        }
+        let Some(ch_id) = ch.get("id").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let ch_name = ch.get("name").and_then(|s| s.as_str()).unwrap_or("Reward");
+        let claim_url = format!("https://web.kick.com/api/v1/gamification/challenges/{ch_id}/claim");
+        let claim_hdrs: Vec<(&str, &str)> = vec![
+            ("Accept", "application/json"),
+            ("Content-Type", "application/json"),
+            ("Origin", "https://kick.com"),
+            ("Referer", "https://kick.com/rewards-hub"),
+            ("Authorization", &auth_str),
+        ];
+
+        let claim_res: Option<Value> = match exec_impersonate("POST", &claim_url, &claim_hdrs, Some("{}"), proxy).await {
+            Ok(stdout) => serde_json::from_str::<Value>(&stdout)
+                .ok()
+                .filter(|v| v.get("data").is_some()),
+            Err(err_msg) if err_msg.starts_with("HTTP ") => {
+                debug!("[{alias}] RewardsHub claim '{ch_name}' failed: {err_msg}");
+                None
+            }
+            Err(_) => {
+                match client
+                    .post(&claim_url)
+                    .header(ORIGIN, "https://kick.com")
+                    .header(REFERER, "https://kick.com/rewards-hub")
+                    .header(AUTHORIZATION, &auth_str)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+                    _ => None,
+                }
+            }
+        };
+
+        if let Some(res_val) = claim_res {
+            let rarity = res_val
+                .pointer("/data/winner/rarity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok");
+            tracing::info!("🎁 [{alias}] Auto-claimed RewardsHub '{ch_name}' ({rarity})");
+            claimed_count += 1;
+        }
+    }
+
+    claimed_count
+}
